@@ -26,6 +26,8 @@ class Pathway:
     name: str
     weight: float
     default_amount: float = 0.0
+    unit: str = "% aktivasyon"
+    scale_max: float = 100.0
     description: str = ""
     custom: bool = False
 
@@ -99,7 +101,7 @@ class AtherosclerosisRiskApp(tk.Tk):
         ttk.Label(
             header,
             text=(
-                "Yolak miktarlarını 0-10 aralığında; damar çapı, tabaka hasarı, tabaka arası kan ve akış hızını girin. "
+                "Yolakları 0-100 aktivasyon yüzdesi, molekül/kopya sayısı veya kendi belirlediğiniz birimle girin. "
                 "Pozitif ağırlık riski artırır, negatif ağırlık azaltır. Model klinik amaçlı değildir."
             ),
             wraplength=1050,
@@ -217,18 +219,22 @@ class AtherosclerosisRiskApp(tk.Tk):
         self.new_name = tk.StringVar()
         self.new_weight = tk.StringVar()
         self.new_default = tk.StringVar(value="0")
+        self.new_unit = tk.StringVar(value="% aktivasyon")
+        self.new_scale_max = tk.StringVar(value="100")
         self.new_description = tk.StringVar()
         self._labeled_entry(parent, "Yolak adı", self.new_name)
         self._labeled_entry(parent, "Etki/ağırlık (-3 ile +3 önerilir)", self.new_weight)
-        self._labeled_entry(parent, "Varsayılan miktar (0-10)", self.new_default)
+        self._labeled_entry(parent, "Varsayılan değer", self.new_default)
+        self._labeled_entry(parent, "Birim (örn. % aktivasyon, pg/mL, kopya, adet)", self.new_unit)
+        self._labeled_entry(parent, "Referans/maksimum değer (normalizasyon için)", self.new_scale_max)
         self._labeled_entry(parent, "Açıklama (isteğe bağlı)", self.new_description)
         ttk.Button(parent, text="Yolağı Ekle ve Kaydet", command=self.add_custom_pathway).pack(fill="x", pady=8)
 
         ttk.Label(
             parent,
             text=(
-                "İpucu: Ağırlık pozitifse yolağın artması olasılığı yükseltir; "
-                "negatifse olasılığı düşürür. Örn. -0.8 koruyucu, +1.1 risk artırıcı."
+                "İpucu: Varsayılan yolaklar % aktivasyon olarak 0-100 girilir. Özel yolakta birimi "
+                "ve referans değerini siz seçebilirsiniz; değer/referans oranı modelde kullanılır."
             ),
             wraplength=390,
             foreground="#555555",
@@ -244,7 +250,7 @@ class AtherosclerosisRiskApp(tk.Tk):
             child.destroy()
         self.amount_vars.clear()
 
-        headings = ("Yolak", "Yön", "Ağırlık", "Miktar (0-10)", "Açıklama")
+        headings = ("Yolak", "Yön", "Ağırlık", "Değer", "Birim", "Referans", "Açıklama")
         for column, heading in enumerate(headings):
             ttk.Label(self.rows_frame, text=heading, font=("TkDefaultFont", 10, "bold")).grid(
                 row=0, column=column, sticky="w", padx=5, pady=5
@@ -259,13 +265,15 @@ class AtherosclerosisRiskApp(tk.Tk):
             ttk.Entry(self.rows_frame, textvariable=amount_var, width=12).grid(
                 row=row_index, column=3, sticky="we", padx=5, pady=3
             )
-            ttk.Label(self.rows_frame, text=pathway.description, wraplength=260).grid(
-                row=row_index, column=4, sticky="w", padx=5, pady=3
+            ttk.Label(self.rows_frame, text=pathway.unit).grid(row=row_index, column=4, sticky="w", padx=5, pady=3)
+            ttk.Label(self.rows_frame, text=f"{pathway.scale_max:g}").grid(row=row_index, column=5, sticky="w", padx=5, pady=3)
+            ttk.Label(self.rows_frame, text=pathway.description, wraplength=240).grid(
+                row=row_index, column=6, sticky="w", padx=5, pady=3
             )
 
     def calculate_probability(self) -> None:
         try:
-            amounts = np.array([self._parse_amount(self.amount_vars[p.name].get()) for p in self.pathways], dtype=float)
+            amounts = np.array([self._parse_pathway_value(self.amount_vars[p.name].get(), p) for p in self.pathways], dtype=float)
             diameter = self._parse_positive_float(self.diameter_var.get(), "Damar çapı")
             wall_thickness = self._parse_nonnegative_float(self.wall_thickness_var.get(), "Damar duvar kalınlığı")
             flow_velocity = self._parse_positive_float(self.flow_velocity_var.get(), "Kan akış hızı")
@@ -278,7 +286,8 @@ class AtherosclerosisRiskApp(tk.Tk):
             return
 
         weights = np.array([p.weight for p in self.pathways], dtype=float)
-        normalized_amounts = amounts / 10.0
+        scale_maxes = np.array([p.scale_max for p in self.pathways], dtype=float)
+        normalized_amounts = np.clip(amounts / scale_maxes, 0.0, 1.0)
         pathway_score = float(np.dot(normalized_amounts, weights))
         baseline_log_odds = -1.2
         raw_score = (
@@ -292,7 +301,11 @@ class AtherosclerosisRiskApp(tk.Tk):
 
         contributions = normalized_amounts * weights
         top_indices = np.argsort(np.abs(contributions))[::-1][:5]
-        top_lines = [f"{self.pathways[i].name}: {contributions[i]:+.3f}" for i in top_indices if contributions[i] != 0]
+        top_lines = [
+            f"{self.pathways[i].name} ({amounts[i]:g} {self.pathways[i].unit}): {contributions[i]:+.3f}"
+            for i in top_indices
+            if contributions[i] != 0
+        ]
         top_lines.append(f"Damar geometrisi: {vessel_metrics['geometry_score']:+.3f}")
         top_lines.append(f"Akış/hemodinami: {flow_metrics['flow_score']:+.3f}")
         top_lines.append(f"Tabaka hasarı/kan girişi: {layer_metrics['layer_score']:+.3f}")
@@ -324,11 +337,16 @@ class AtherosclerosisRiskApp(tk.Tk):
         self._draw_flow(flow_velocity, flow_metrics, vessel_metrics)
 
     @staticmethod
-    def _parse_amount(raw_value: str) -> float:
-        amount = AtherosclerosisRiskApp._parse_nonnegative_float(raw_value, "Yolak miktarı")
-        if not 0.0 <= amount <= 10.0:
-            raise ValueError("Miktarlar 0 ile 10 arasında olmalıdır.")
-        return amount
+    def _parse_pathway_value(raw_value: str, pathway: Pathway) -> float:
+        value = AtherosclerosisRiskApp._parse_nonnegative_float(raw_value, pathway.name)
+        if pathway.scale_max <= 0.0:
+            raise ValueError(f"{pathway.name} için referans/maksimum değer 0'dan büyük olmalıdır.")
+        if value > pathway.scale_max:
+            raise ValueError(
+                f"{pathway.name} değeri {pathway.scale_max:g} {pathway.unit} referansını aşamaz. "
+                "Daha büyük değer kullanmak istiyorsanız özel yolakta referans/maksimum değeri artırın."
+            )
+        return value
 
     @staticmethod
     def _parse_positive_float(raw_value: str, label: str) -> float:
@@ -734,18 +752,32 @@ class AtherosclerosisRiskApp(tk.Tk):
             return
         try:
             weight = float(self.new_weight.get().replace(",", "."))
-            default_amount = self._parse_amount(self.new_default.get())
+            scale_max = self._parse_positive_float(self.new_scale_max.get(), "Referans/maksimum değer")
+            unit = self.new_unit.get().strip() or "birim"
+            default_amount = self._parse_nonnegative_float(self.new_default.get(), "Varsayılan değer")
+            if default_amount > scale_max:
+                raise ValueError("Varsayılan değer referans/maksimum değerden büyük olamaz.")
         except ValueError as exc:
             messagebox.showerror("Geçersiz değer", str(exc))
             return
 
-        pathway = Pathway(name=name, weight=weight, default_amount=default_amount, description=description, custom=True)
+        pathway = Pathway(
+            name=name,
+            weight=weight,
+            default_amount=default_amount,
+            unit=unit,
+            scale_max=scale_max,
+            description=description,
+            custom=True,
+        )
         self.pathways.append(pathway)
         self.save_custom_pathways(pathway)
         self._render_pathway_rows()
         self.new_name.set("")
         self.new_weight.set("")
         self.new_default.set("0")
+        self.new_unit.set("% aktivasyon")
+        self.new_scale_max.set("100")
         self.new_description.set("")
         messagebox.showinfo("Kaydedildi", f"{name} yolağı eklendi.")
 
@@ -755,7 +787,14 @@ class AtherosclerosisRiskApp(tk.Tk):
             return []
         try:
             raw_pathways = json.loads(CUSTOM_PATHWAYS_FILE.read_text(encoding="utf-8"))
-            return [Pathway(**item, custom=True) for item in raw_pathways]
+            pathways: list[Pathway] = []
+            for item in raw_pathways:
+                pathway_data = dict(item)
+                pathway_data.setdefault("unit", "% aktivasyon")
+                pathway_data.setdefault("scale_max", 100.0)
+                pathway_data["custom"] = True
+                pathways.append(Pathway(**pathway_data))
+            return pathways
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             messagebox.showwarning("Özel yolaklar yüklenemedi", f"Dosya okunamadı: {exc}")
             return []
